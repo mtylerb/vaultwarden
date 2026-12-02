@@ -52,7 +52,17 @@ jobs:
           curl -fsS http://127.0.0.1:18080/identity/accounts/webauthn/assertion-options | jq -e '.options.challenge | type == "string" and length > 0'
           docker exec vw-candidate /vaultwarden --version
           docker restart vw-candidate
-          curl --retry 20 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:18080/alive
+          ready=false
+          for i in $(seq 1 60); do
+            if curl --max-time 5 -fsS http://127.0.0.1:18080/alive; then
+              ready=true
+              break
+            fi
+            test "$(docker inspect -f '{{.State.Running}}' vw-candidate)" = true
+            sleep 2
+          done
+          test "$ready" = true
+          curl --max-time 10 -fsS http://127.0.0.1:18080/identity/accounts/webauthn/assertion-options | jq -e '.options.challenge | type == "string" and length > 0'
       - name: Publish smoke-tested candidate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
