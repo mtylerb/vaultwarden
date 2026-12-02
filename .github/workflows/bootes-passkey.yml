@@ -1,0 +1,63 @@
+name: Bootes passkey candidate
+on:
+  push:
+    branches: ['testing/bootes-passkey-20261202']
+    paths: ['.github/workflows/bootes-passkey.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: bootes-passkey-2b31cea1
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      IMAGE: ghcr.io/mtylerb/vaultwarden:passkey-2b31cea1
+      SOURCE: 2b31cea14776d398dffe37056c27d22393a31eb9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2b31cea14776d398dffe37056c27d22393a31eb9
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build pinned AMD64 image
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          docker buildx build --platform linux/amd64 --load \
+            --build-arg VW_VERSION=1.37.5-2b31cea1 \
+            --label "org.opencontainers.image.revision=$SOURCE" \
+            --label org.opencontainers.image.source=https://github.com/mtylerb/vaultwarden \
+            --tag "$IMAGE" .
+      - name: Verify isolated startup and passkey challenge
+        run: |
+          set -euo pipefail
+          docker volume create vw-candidate-data
+          trap 'docker logs vw-candidate; docker rm -f vw-candidate; docker volume rm vw-candidate-data' EXIT
+          docker run -d --name vw-candidate -v vw-candidate-data:/data \
+            -p 127.0.0.1:18080:80 \
+            -e DOMAIN=https://vault.example.test \
+            -e SIGNUPS_ALLOWED=false \
+            -e EXPERIMENTAL_CLIENT_FEATURE_FLAGS=pm-35928-premium-user-health-reports \
+            "$IMAGE"
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18080/api/config > "$RUNNER_TEMP/vw-config.json"; then break; fi
+            test "$(docker inspect -f '{{.State.Running}}' vw-candidate)" = true
+            sleep 2
+          done
+          jq -e '.featureStates["pm-35928-premium-user-health-reports"] == true' "$RUNNER_TEMP/vw-config.json"
+          curl -fsS http://127.0.0.1:18080/identity/accounts/webauthn/assertion-options | jq -e '.options.challenge | type == "string" and length > 0'
+          docker exec vw-candidate /vaultwarden --version
+          docker restart vw-candidate
+          curl --retry 20 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:18080/alive
+      - name: Publish smoke-tested candidate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect --format '{{json .RepoDigests}}' "$IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
